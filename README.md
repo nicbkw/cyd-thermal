@@ -67,6 +67,16 @@ chess (checkerboard) mode, each I2C read returns one half of a checkerboard
 pattern of pixels, leaving the other half untouched in the result buffer.
 `MLX90640_CalculateTo()` only writes the pixels belonging to the subpage it
 was just given, so `frame[]` accumulates a complete image across two reads.
+Factory-calibrated bad pixels (`brokenPixels`) and outlier pixels
+(`outlierPixels`) are corrected every frame via `MLX90640_BadPixelsCorrection()`,
+interpolating defect locations from valid neighbors.
+
+The Melexis library in `lib/MLX90640/` has been optimized for ESP32 hardware:
+emulated 64-bit double math was replaced with single-precision 32-bit hardware
+FPU operations (`sqrtf`, float literals), inner chess-pattern checks use fast
+bitwise masks, and I2C chunk transfers were doubled from 32 to 64 words.
+Boot-time EEPROM extraction reuses the static `mlxFrame[]` buffer, eliminating
+dynamic heap allocations.
 
 I2C runs at 1 MHz once the sensor is confirmed up (conservatively probed at
 400 kHz first, since the initial EEPROM dump is an 832-word read and the
@@ -74,65 +84,82 @@ worst possible moment to discover a marginal bus). If reads start failing at
 speed, the bus falls back to 400 kHz automatically.
 
 A power-cycle-proof recovery routine (`i2cRecover`) bit-bangs the bus free
-before every `Wire.begin()`. This matters because the ESP32 resetting (a
-reflash, a watchdog trip) does not power-cycle the sensor — it can be left
-mid-transaction holding SDA low, which a plain `Wire.begin()` retry cannot
-fix, since the master can't issue a START while SDA is stuck low.
+before every `Wire.begin()`, terminating with a manual STOP sequence. This
+matters because the ESP32 resetting (a reflash, a watchdog trip) does not
+power-cycle the sensor — it can be left mid-transaction holding SDA low,
+which a plain `Wire.begin()` retry cannot fix, since the master can't issue
+a START while SDA is stuck low.
+
+### Filtering and image enhancement
+
+The raw thermal stream passes through three complementary stages:
+
+1. **Subpage-aware temporal filter**: In `SUBPAGE_RENDER 1` mode, an exponential
+   moving average (`FILTER_ALPHA`) smooths sensor noise across time. Only pixels
+   belonging to the active subpage are updated each cycle, eliminating the
+   checkerboard phase lag and tearing of a naive full-frame filter.
+2. **Spatial 3×3 Gaussian pre-filter**: A separable 1D Gaussian kernel
+   `[0.25, 0.50, 0.25]` is applied across rows and columns with clamp-to-edge
+   boundary replication. This attenuates single-pixel NETD noise before
+   upscaling, preventing random sensor jitter from expanding into large blotches.
+3. **Thermal boundary sharpening**: A discrete 2D Laplacian operator evaluates
+   edge gradients on the Gaussian-smoothed field and applies high-pass boost
+   (`SHARPEN_BETA 0.35`). Because the field is already smoothed of sensor noise,
+   this selectively sharpens real physical boundaries (edges of people, hot
+   components, drafts) without amplifying noise grain.
 
 ### Rendering
 
-The 32x24 sensor image is bilinearly upscaled 8x to 256x192 and drawn into
-the left side of the 320x240 landscape display, with a colour scale bar and
+The 32x24 sensor image is upscaled 8x to 256x192 and drawn into the left
+side of the 320x240 landscape display, with a colour scale bar and
 temperature readouts in the right-hand margin and a centre-point readout and
 frame rate in the bottom margin.
 
-Key performance choices, since there's no PSRAM and the sensor is being read
-as fast as I2C allows:
+Key performance and image quality choices:
 
-- **Bilinear interpolation weights are precomputed once** (`buildMaps()`),
-  not recalculated per pixel per frame — this was previously ~49k `floorf`
-  calls and divisions per frame for identical results every time.
-- **The image is rendered and pushed in 8-row bands**, not as one 98 KB
-  framebuffer (which wouldn't fit in heap). Two band buffers alternate: one
-  is being transferred over SPI (via `pushImageDMA`) while the other is
-  being computed, overlapping ~10 ms of arithmetic with ~18 ms of SPI per
-  band for close to a free 40% speedup. DMA is currently disabled at compile
-  time (`USE_DMA 0`) pending validation; the double-buffered path is in
-  place and tested but falls back to plain blocking `pushImage()`.
-- **The screen redraws after every subpage, not every full frame**
-  (`SUBPAGE_RENDER 1`), doubling the perceived update rate at identical I2C
-  cost — each redraw is half fresh pixels, half one subpage old.
-- **A colour LUT (256 entries, Inferno) is built once at boot**, not
-  evaluated per pixel. Inferno was picked over a single-hue or rainbow/jet
-  ramp because it's monotonic in luminance (readable in greyscale, print, or
-  to a colourblind viewer) while still resolving far more distinguishable
-  steps than a single hue, since it varies luminance and hue together.
+- **Bicubic Catmull-Rom interpolation**: Replaces bilinear upscaling with
+  4-point cubic Hermite splines ($C^1$ continuous tangents). Contours and
+  isotherms become smooth, rounded curves rather than faceted diamonds.
+- **Precomputed mapping tables**: Weight and coordinate maps (`xs0..xs3`,
+  `ys0..ys3`, `xw0..xw3`, `yw0..yw3`) are built once at boot (`buildMaps()`)
+  with horizontal/vertical mirror flipping folded in.
+- **Separable scanline evaluation**: `renderBand()` computes a 32-element
+  vertical cubic slice once per scanline ($\approx 128$ FLOPs), then evaluates
+  4-point horizontal splines across the 256 screen pixels ($\approx 1.5$ ms
+  per frame total).
+- **Asynchronous double-buffered SPI DMA**: The image is rendered and pushed
+  in 16-row bands. Two buffers alternate: while one is being transferred over
+  SPI via `pushImageDMA()`, the other is being computed, fully overlapping
+  computation with SPI bus transfer (`USE_DMA 1` with `-O3` optimization).
+- **SPI wire-order colour LUT**: A 256-entry Inferno palette is built once at
+  boot with bytes pre-swapped into SPI wire order (`lut[i] = (c >> 8) | (c << 8)`).
+  This allows DMA to transmit directly to the ILI9341 display with zero runtime
+  conversion, ensuring correct hue rendering and avoiding little-endian false contours.
+- **Subpage rendering**: The screen redraws after every subpage (`SUBPAGE_RENDER 1`),
+  delivering a smooth 16 Hz display update rate matching the sensor's subpage frequency.
 
-### Auto-ranging and filtering
+### Auto-ranging and readouts
 
-The colour scale's hot/cold endpoints auto-range every frame, but by the
-2nd/98th percentile of pixel values rather than raw min/max — a single noisy
-pixel or a stale/fresh subpage mismatch during a fast scene change would
-otherwise stretch the whole colour scale to one outlier and flash the image.
-The range itself is then temporally smoothed (`SMOOTH`) so the scale doesn't
-jitter frame to frame, and pixel values are separately low-pass filtered
-(`FILTER_ALPHA`) to suppress the sensor's own per-pixel noise, which is
-invisible against a real thermal gradient but reads as grain once the colour
-scale is stretched tight around a narrow scene.
+The colour scale's hot/cold endpoints auto-range every frame using the
+2nd/98th percentiles (`std::nth_element` on a scratch buffer) rather than raw
+min/max, with NaN guards and minimum span protection (`SPAN_MIN`). The range
+itself is temporally smoothed (`SMOOTH`) to prevent flicker.
+
+The crosshair temperature averages the 4 central sensor pixels of the
+sharpened field, ensuring both checkerboard subpages contribute equally to
+the readout.
 
 ### Screenshots
 
 Pressing the BOOT button saves a JPEG to the SD card (`/thermal0000.jpg`,
-incrementing, existing files are never overwritten). Rather than
-re-rendering the scene into an off-screen buffer, a screenshot reads back
-whatever is actually on the glass via the display's MISO line and encodes
-that directly — so it always matches what the viewer sees, colour scale and
-readouts included, not just the raw thermal image.
+incrementing, existing files are never overwritten). Screenshots read back
+whatever is displayed on the glass via the display's MISO line, capturing
+the actual rendered image, colour scale bar, and UI panels.
 
-Holding the button (or rather, the rising edge of a press while not already
-capturing) starts a 2-second burst that saves every rendered frame instead
-of a single shot — a diagnostic aid for catching a transient rendering
-artifact frame-by-frame after the fact rather than trying to catch it live.
+- **Tap (< 500 ms)**: saves a single screenshot.
+- **Hold ($\ge 500$ ms)**: records a 2-second burst saving every rendered
+  frame — useful for capturing transient thermal events.
+- The JPEG encoder output buffer is right-sized to 32 KB to avoid heap fragmentation.
 
 ## Wiring summary
 

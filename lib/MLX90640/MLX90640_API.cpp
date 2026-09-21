@@ -53,8 +53,14 @@ int MLX90640_GetFrameData(uint8_t slaveAddr, uint16_t *frameData)
     uint8_t cnt = 0;
 
     dataReady = 0;
+    const uint32_t pollStart = millis();
     while(dataReady == 0)
     {
+        if (millis() - pollStart > 500)
+        {
+            return -8; // timeout waiting for dataReady
+        }
+        delayMicroseconds(500);
         error = MLX90640_I2CRead(slaveAddr, 0x8000, 1, &statusRegister);
         if(error != 0)
         {
@@ -303,22 +309,22 @@ void MLX90640_CalculateTo(uint16_t *frameData, const paramsMLX90640 *params, flo
     vdd = MLX90640_GetVdd(frameData, params);
     ta = MLX90640_GetTa(frameData, params);
 
-    ta4 = (ta + 273.15);
+    ta4 = (ta + 273.15f);
     ta4 = ta4 * ta4;
     ta4 = ta4 * ta4;
-    tr4 = (tr + 273.15);
+    tr4 = (tr + 273.15f);
     tr4 = tr4 * tr4;
     tr4 = tr4 * tr4;
-    taTr = tr4 - (tr4-ta4)/emissivity;
+    taTr = tr4 - (tr4 - ta4) / emissivity;
 
-    ktaScale = pow(2,(double)params->ktaScale);
-    kvScale = pow(2,(double)params->kvScale);
-    alphaScale = pow(2,(double)params->alphaScale);
+    ktaScale = (float)(1 << params->ktaScale);
+    kvScale = (float)(1 << params->kvScale);
+    alphaScale = (float)(1 << params->alphaScale);
 
-    alphaCorrR[0] = 1 / (1 + params->ksTo[0] * 40);
-    alphaCorrR[1] = 1 ;
-    alphaCorrR[2] = (1 + params->ksTo[1] * params->ct[2]);
-    alphaCorrR[3] = alphaCorrR[2] * (1 + params->ksTo[2] * (params->ct[3] - params->ct[2]));
+    alphaCorrR[0] = 1.0f / (1.0f + params->ksTo[0] * 40.0f);
+    alphaCorrR[1] = 1.0f;
+    alphaCorrR[2] = (1.0f + params->ksTo[1] * params->ct[2]);
+    alphaCorrR[3] = alphaCorrR[2] * (1.0f + params->ksTo[2] * (params->ct[3] - params->ct[2]));
 
 //------------------------- Gain calculation -----------------------------------
     gain = frameData[778];
@@ -342,81 +348,101 @@ void MLX90640_CalculateTo(uint16_t *frameData, const paramsMLX90640 *params, flo
         }
         irDataCP[i] = irDataCP[i] * gain;
     }
-    irDataCP[0] = irDataCP[0] - params->cpOffset[0] * (1 + params->cpKta * (ta - 25)) * (1 + params->cpKv * (vdd - 3.3));
+
+    const float ta_comp = 1.0f + params->cpKta * (ta - 25.0f);
+    const float vdd_comp = 1.0f + params->cpKv * (vdd - 3.3f);
+    const float ta_vdd_comp = ta_comp * vdd_comp;
+
+    irDataCP[0] = irDataCP[0] - params->cpOffset[0] * ta_vdd_comp;
     if( mode ==  params->calibrationModeEE)
     {
-        irDataCP[1] = irDataCP[1] - params->cpOffset[1] * (1 + params->cpKta * (ta - 25)) * (1 + params->cpKv * (vdd - 3.3));
+        irDataCP[1] = irDataCP[1] - params->cpOffset[1] * ta_vdd_comp;
     }
     else
     {
-      irDataCP[1] = irDataCP[1] - (params->cpOffset[1] + params->ilChessC[0]) * (1 + params->cpKta * (ta - 25)) * (1 + params->cpKv * (vdd - 3.3));
+        irDataCP[1] = irDataCP[1] - (params->cpOffset[1] + params->ilChessC[0]) * ta_vdd_comp;
     }
+
+    const uint16_t targetSubPage = frameData[833];
+    const float ta_diff = ta - 25.0f;
+    const float vdd_diff = vdd - 3.3f;
+    const float ktaScaleInv = 1.0f / ktaScale;
+    const float kvScaleInv = 1.0f / kvScale;
+    const float alphaCompFactor = (SCALEALPHA * alphaScale) * (1.0f + params->KsTa * ta_diff);
+    const float tgcTerm = params->tgc * irDataCP[subPage];
+    const float ksTo1_273 = 1.0f - params->ksTo[1] * 273.15f;
+    const bool isNotCalMode = (mode != params->calibrationModeEE);
 
     for( int pixelNumber = 0; pixelNumber < 768; pixelNumber++)
     {
-        ilPattern = pixelNumber / 32 - (pixelNumber / 64) * 2;
-        chessPattern = ilPattern ^ (pixelNumber - (pixelNumber/2)*2);
-        conversionPattern = ((pixelNumber + 2) / 4 - (pixelNumber + 3) / 4 + (pixelNumber + 1) / 4 - pixelNumber / 4) * (1 - 2 * ilPattern);
+        const int8_t ilPattern = (pixelNumber >> 5) & 1;
+        const int8_t pattern = (mode == 0) ? ilPattern : (ilPattern ^ (pixelNumber & 1));
 
-        if(mode == 0)
+        if(pattern != targetSubPage)
         {
-          pattern = ilPattern;
+            continue;
+        }
+
+        irData = frameData[pixelNumber];
+        if(irData > 32767)
+        {
+            irData = irData - 65536;
+        }
+        irData = irData * gain;
+
+        kta = params->kta[pixelNumber] * ktaScaleInv;
+        kv = params->kv[pixelNumber] * kvScaleInv;
+        irData = irData - params->offset[pixelNumber] * (1.0f + kta * ta_diff) * (1.0f + kv * vdd_diff);
+
+        if(isNotCalMode)
+        {
+            const int8_t conversionPattern = ((pixelNumber + 2) / 4 - (pixelNumber + 3) / 4 + (pixelNumber + 1) / 4 - pixelNumber / 4) * (1 - 2 * ilPattern);
+            irData = irData + params->ilChessC[2] * (2 * ilPattern - 1) - params->ilChessC[1] * conversionPattern;
+        }
+
+        irData = (irData - tgcTerm) / emissivity;
+
+        alphaCompensated = alphaCompFactor / params->alpha[pixelNumber];
+
+        Sx = alphaCompensated * alphaCompensated * alphaCompensated * (irData + alphaCompensated * taTr);
+        if (Sx > 0.0f) {
+            Sx = sqrtf(sqrtf(Sx)) * params->ksTo[1];
+        } else {
+            Sx = 0.0f;
+        }
+
+        const float To_term1 = irData / (alphaCompensated * ksTo1_273 + Sx) + taTr;
+        if (To_term1 > 0.0f) {
+            To = sqrtf(sqrtf(To_term1)) - 273.15f;
+        } else {
+            To = -273.15f;
+        }
+
+        if(To < params->ct[1])
+        {
+            range = 0;
+        }
+        else if(To < params->ct[2])
+        {
+            range = 1;
+        }
+        else if(To < params->ct[3])
+        {
+            range = 2;
         }
         else
         {
-          pattern = chessPattern;
+            range = 3;
         }
 
-        if(pattern == frameData[833])
-        {
-            irData = frameData[pixelNumber];
-            if(irData > 32767)
-            {
-                irData = irData - 65536;
-            }
-            irData = irData * gain;
-
-            kta = params->kta[pixelNumber]/ktaScale;
-            kv = params->kv[pixelNumber]/kvScale;
-            irData = irData - params->offset[pixelNumber]*(1 + kta*(ta - 25))*(1 + kv*(vdd - 3.3));
-
-            if(mode !=  params->calibrationModeEE)
-            {
-              irData = irData + params->ilChessC[2] * (2 * ilPattern - 1) - params->ilChessC[1] * conversionPattern;
-            }
-
-            irData = irData - params->tgc * irDataCP[subPage];
-            irData = irData / emissivity;
-
-            alphaCompensated = SCALEALPHA*alphaScale/params->alpha[pixelNumber];
-            alphaCompensated = alphaCompensated*(1 + params->KsTa * (ta - 25));
-
-            Sx = alphaCompensated * alphaCompensated * alphaCompensated * (irData + alphaCompensated * taTr);
-            Sx = sqrt(sqrt(Sx)) * params->ksTo[1];
-
-            To = sqrt(sqrt(irData/(alphaCompensated * (1 - params->ksTo[1] * 273.15) + Sx) + taTr)) - 273.15;
-
-            if(To < params->ct[1])
-            {
-                range = 0;
-            }
-            else if(To < params->ct[2])
-            {
-                range = 1;
-            }
-            else if(To < params->ct[3])
-            {
-                range = 2;
-            }
-            else
-            {
-                range = 3;
-            }
-
-            To = sqrt(sqrt(irData / (alphaCompensated * alphaCorrR[range] * (1 + params->ksTo[range] * (To - params->ct[range]))) + taTr)) - 273.15;
-
-            result[pixelNumber] = To;
+        const float To_term2 = irData / (alphaCompensated * alphaCorrR[range] * (1.0f + params->ksTo[range] * (To - params->ct[range]))) + taTr;
+        if (To_term2 > 0.0f) {
+            To = sqrtf(sqrtf(To_term2)) - 273.15f;
+        } else {
+            To = -273.15f;
         }
+
+        result[pixelNumber] = To;
     }
 }
 

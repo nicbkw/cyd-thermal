@@ -14,7 +14,7 @@
 #include <Wire.h>
 #include "MLX90640_API.h"
 
-static const uint16_t CHUNK_WORDS = 32;
+static const uint16_t CHUNK_WORDS = 64;
 
 void MLX90640_I2CInit(void) {}
 

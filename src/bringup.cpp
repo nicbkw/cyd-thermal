@@ -72,7 +72,9 @@ static void writeLdr() {
   tft.setTextDatum(TL_DATUM);
   tft.setTextColor(TFT_DARKGREY, TFT_BLACK);
   tft.setTextPadding(100);
-  tft.drawString("ldr " + String(ldrValue), 8, tft.height() - FOOTER_H + 2, 2);
+  char buf[20];
+  snprintf(buf, sizeof(buf), "ldr %d", ldrValue);
+  tft.drawString(buf, 8, tft.height() - FOOTER_H + 2, 2);
   tft.setTextPadding(0);
 }
 
@@ -176,8 +178,8 @@ void loop() {
 
       TS_Point p = touchscreen.getPoint();
 
-      int16_t x = map(p.x, RAW_X_MIN, RAW_X_MAX, 0, tft.width());
-      int16_t y = map(p.y, RAW_Y_MIN, RAW_Y_MAX, 0, tft.height());
+      int16_t x = map(p.x, RAW_X_MIN, RAW_X_MAX, 0, tft.width() - 1);
+      int16_t y = map(p.y, RAW_Y_MIN, RAW_Y_MAX, 0, tft.height() - 1);
       x = constrain(x, 0, tft.width() - 1);
       y = constrain(y, 0, tft.height() - 1);
 

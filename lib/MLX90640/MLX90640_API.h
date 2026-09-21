@@ -19,7 +19,7 @@
 
 #include "Arduino.h"
 
-#define SCALEALPHA 0.000001
+#define SCALEALPHA 0.000001f
 
 /* #define MLX90640_DEBUG */
 

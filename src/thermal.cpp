@@ -62,14 +62,8 @@
 // frames.
 #define SUBPAGE_RENDER 1
 
-// Diagnostic toggle: pushImageDMA() double-buffering is the other thing this
-// firmware added alongside SD/JPEG screenshots (the old build only ever used
-// blocking pushImage()). A screenshot reads back the panel only after
-// dmaWait()+endWrite() report the transfer complete, so it can never observe
-// a write still in flight -- if a tearing artifact is visible live but never
-// in a captured frame, that is consistent with a race in the DMA path, not
-// with the computed pixel data. Set to 0 to force the old blocking path.
-#define USE_DMA 0
+// Double-buffered SPI DMA transfers band N while the CPU computes band N+1.
+#define USE_DMA 1
 
 static const float EMISSIVITY     = 0.95f;
 static const float TA_SHIFT   = 8.0f;   // Ta reads ~8 C above ambient in free air
@@ -99,8 +93,8 @@ static const float SMOOTH   = 0.20f;
 // an ordinary sensor noise spike -- or a handful of mismatched pixels -- into
 // a full-contrast flash. Clipping the outer 2% at each end trades a little
 // range at the true extremes for a scale that isn't at the mercy of outliers.
-static const float PCT_LO = 0.02f;
-static const float PCT_HI = 0.98f;
+static constexpr float PCT_LO = 0.02f;
+static constexpr float PCT_HI = 0.98f;
 
 // Per-pixel temporal low-pass. MLX90640 NETD at 16 Hz/18-bit is on the order
 // of 0.1-0.2 C RMS, which is invisible against a real thermal gradient but
@@ -124,7 +118,9 @@ static const uint8_t MLX_RATE_16HZ = 5;   // SUBPAGE rate, see loop()
 
 static uint16_t mlxFrame[834];
 static float    frame[SRC_W * SRC_H];          // persistent across subpages
-static float    smoothed[SRC_W * SRC_H];       // temporally filtered, what's drawn
+static float    smoothed[SRC_W * SRC_H];       // temporally filtered
+static float    blurred[SRC_W * SRC_H];        // spatially Gaussian-filtered
+static float    spatial[SRC_W * SRC_H];        // sharpened thermal field, what's drawn
 static bool     haveSmoothed = false;
 static float    rangeBuf[SRC_W * SRC_H];       // scratch copy for percentile scan
 static uint16_t bandA[IMG_W * BAND];
@@ -184,64 +180,198 @@ static void buildLut() {
     uint8_t r = STOPS[s].r + f * (STOPS[s + 1].r - STOPS[s].r);
     uint8_t g = STOPS[s].g + f * (STOPS[s + 1].g - STOPS[s].g);
     uint8_t b = STOPS[s].b + f * (STOPS[s + 1].b - STOPS[s].b);
-    lut[i] = tft.color565(r, g, b);
+    uint16_t c = tft.color565(r, g, b);
+    lut[i] = (uint16_t)((c >> 8) | (c << 8));
   }
 }
 
-static inline uint16_t mapColour(float v, float lo, float invSpan) {
-  int idx = (int)((v - lo) * invSpan * 255.0f);
+static inline uint16_t mapColour(float v, float lo, float scale255) {
+  int idx = (int)((v - lo) * scale255);
   if (idx < 0) idx = 0;
-  if (idx > 255) idx = 255;
+  else if (idx > 255) idx = 255;
   return lut[idx];
 }
 
-// Precomputed bilinear maps. The weights and source indices are identical every
-// frame, so computing them per pixel was 49k floorf calls and divisions per
-// frame for nothing. Built once, with FLIP folded in so the inner loop has no
-// branches at all.
-static uint8_t xs0[IMG_W], xs1[IMG_W];
-static uint8_t ys0[IMG_H], ys1[IMG_H];
-static float   xw[IMG_W], yw[IMG_H];
+// Precomputed bicubic (Catmull-Rom) maps. Evaluates a 4x4 neighborhood with C1
+// continuous derivatives, eliminating bilinear diamond creases.
+// Built once with FLIP folded in so the inner loop has zero branches.
+static uint8_t xs0[IMG_W], xs1[IMG_W], xs2[IMG_W], xs3[IMG_W];
+static uint8_t ys0[IMG_H], ys1[IMG_H], ys2[IMG_H], ys3[IMG_H];
+static float   xw0[IMG_W], xw1[IMG_W], xw2[IMG_W], xw3[IMG_W];
+static float   yw0[IMG_H], yw1[IMG_H], yw2[IMG_H], yw3[IMG_H];
 
 static void buildMaps() {
   for (int ox = 0; ox < IMG_W; ox++) {
     float fx = (ox + 0.5f) / SCALE - 0.5f;
-    int   x0 = (int)floorf(fx);
-    float w  = fx - x0;
-    int   x1 = x0 + 1;
-    if (x0 < 0) { x0 = 0; x1 = 0; w = 0; }
-    if (x1 > SRC_W - 1) { x1 = SRC_W - 1; if (x0 > SRC_W - 1) x0 = SRC_W - 1; }
-    if (FLIP_X) { x0 = SRC_W - 1 - x0; x1 = SRC_W - 1 - x1; }
-    xs0[ox] = x0; xs1[ox] = x1; xw[ox] = w;
+    int   i  = (int)floorf(fx);
+    float t  = fx - (float)i;
+
+    int x0 = i - 1;
+    int x1 = i;
+    int x2 = i + 1;
+    int x3 = i + 2;
+
+    if (x0 < 0) x0 = 0;
+    if (x1 < 0) x1 = 0;
+    if (x2 < 0) x2 = 0;
+    if (x3 < 0) x3 = 0;
+
+    if (x0 > SRC_W - 1) x0 = SRC_W - 1;
+    if (x1 > SRC_W - 1) x1 = SRC_W - 1;
+    if (x2 > SRC_W - 1) x2 = SRC_W - 1;
+    if (x3 > SRC_W - 1) x3 = SRC_W - 1;
+
+    if (FLIP_X) {
+      x0 = SRC_W - 1 - x0;
+      x1 = SRC_W - 1 - x1;
+      x2 = SRC_W - 1 - x2;
+      x3 = SRC_W - 1 - x3;
+    }
+
+    xs0[ox] = (uint8_t)x0;
+    xs1[ox] = (uint8_t)x1;
+    xs2[ox] = (uint8_t)x2;
+    xs3[ox] = (uint8_t)x3;
+
+    float t2 = t * t;
+    float t3 = t2 * t;
+    xw0[ox] = 0.5f * (-t3 + 2.0f * t2 - t);
+    xw1[ox] = 0.5f * (3.0f * t3 - 5.0f * t2 + 2.0f);
+    xw2[ox] = 0.5f * (-3.0f * t3 + 4.0f * t2 + t);
+    xw3[ox] = 0.5f * (t3 - t2);
   }
+
   for (int oy = 0; oy < IMG_H; oy++) {
     float fy = (oy + 0.5f) / SCALE - 0.5f;
-    int   y0 = (int)floorf(fy);
-    float w  = fy - y0;
-    int   y1 = y0 + 1;
-    if (y0 < 0) { y0 = 0; y1 = 0; w = 0; }
-    if (y1 > SRC_H - 1) { y1 = SRC_H - 1; if (y0 > SRC_H - 1) y0 = SRC_H - 1; }
-    if (FLIP_Y) { y0 = SRC_H - 1 - y0; y1 = SRC_H - 1 - y1; }
-    ys0[oy] = y0; ys1[oy] = y1; yw[oy] = w;
+    int   j  = (int)floorf(fy);
+    float t  = fy - (float)j;
+
+    int y0 = j - 1;
+    int y1 = j;
+    int y2 = j + 1;
+    int y3 = j + 2;
+
+    if (y0 < 0) y0 = 0;
+    if (y1 < 0) y1 = 0;
+    if (y2 < 0) y2 = 0;
+    if (y3 < 0) y3 = 0;
+
+    if (y0 > SRC_H - 1) y0 = SRC_H - 1;
+    if (y1 > SRC_H - 1) y1 = SRC_H - 1;
+    if (y2 > SRC_H - 1) y2 = SRC_H - 1;
+    if (y3 > SRC_H - 1) y3 = SRC_H - 1;
+
+    if (FLIP_Y) {
+      y0 = SRC_H - 1 - y0;
+      y1 = SRC_H - 1 - y1;
+      y2 = SRC_H - 1 - y2;
+      y3 = SRC_H - 1 - y3;
+    }
+
+    ys0[oy] = (uint8_t)y0;
+    ys1[oy] = (uint8_t)y1;
+    ys2[oy] = (uint8_t)y2;
+    ys3[oy] = (uint8_t)y3;
+
+    float t2 = t * t;
+    float t3 = t2 * t;
+    yw0[oy] = 0.5f * (-t3 + 2.0f * t2 - t);
+    yw1[oy] = 0.5f * (3.0f * t3 - 5.0f * t2 + 2.0f);
+    yw2[oy] = 0.5f * (-3.0f * t3 + 4.0f * t2 + t);
+    yw3[oy] = 0.5f * (t3 - t2);
+  }
+}
+
+// -------------------------------------------------------- spatial filter ---
+// 3x3 separable Gaussian filter ([1, 2, 1]/4 horizontal and vertical) with
+// clamped edge boundary replication. Smooths high-frequency NETD noise before
+// sharpening and interpolation.
+static void applySpatialGaussian(const float *src, float *dst) {
+  static float temp[SRC_W * SRC_H];
+
+  // Horizontal pass: kernel [0.25, 0.5, 0.25]
+  for (int y = 0; y < SRC_H; y++) {
+    const int row = y * SRC_W;
+    temp[row] = 0.75f * src[row] + 0.25f * src[row + 1];
+    for (int x = 1; x < SRC_W - 1; x++) {
+      temp[row + x] = 0.25f * src[row + x - 1] + 0.5f * src[row + x] + 0.25f * src[row + x + 1];
+    }
+    temp[row + SRC_W - 1] = 0.25f * src[row + SRC_W - 2] + 0.75f * src[row + SRC_W - 1];
+  }
+
+  // Vertical pass: kernel [0.25, 0.5, 0.25]
+  // Row 0 (clamp y-1 to 0)
+  for (int x = 0; x < SRC_W; x++) {
+    dst[x] = 0.75f * temp[x] + 0.25f * temp[SRC_W + x];
+  }
+  // Rows 1 to SRC_H - 2
+  for (int y = 1; y < SRC_H - 1; y++) {
+    const float *prev = &temp[(y - 1) * SRC_W];
+    const float *curr = &temp[y * SRC_W];
+    const float *next = &temp[(y + 1) * SRC_W];
+    float       *out  = &dst[y * SRC_W];
+    for (int x = 0; x < SRC_W; x++) {
+      out[x] = 0.25f * prev[x] + 0.5f * curr[x] + 0.25f * next[x];
+    }
+  }
+  // Row SRC_H - 1 (clamp y+1 to SRC_H - 1)
+  const float *prev = &temp[(SRC_H - 2) * SRC_W];
+  const float *curr = &temp[(SRC_H - 1) * SRC_W];
+  float       *out  = &dst[(SRC_H - 1) * SRC_W];
+  for (int x = 0; x < SRC_W; x++) {
+    out[x] = 0.25f * prev[x] + 0.75f * curr[x];
+  }
+}
+
+// ------------------------------------------------------ sharpening filter ---
+// Laplacian edge-enhancement on the Gaussian-filtered field. Because the
+// field was pre-smoothed of high-frequency NETD noise, this selectively boosts
+// true thermal transitions (objects, components, boundaries) without amplifying
+// sensor noise.
+#define SHARPEN_BETA 0.35f
+
+static void applySharpen(const float *src, float *dst) {
+  for (int y = 0; y < SRC_H; y++) {
+    const int ym1 = (y > 0) ? y - 1 : 0;
+    const int yp1 = (y < SRC_H - 1) ? y + 1 : SRC_H - 1;
+    const float *rPrev = &src[ym1 * SRC_W];
+    const float *rCurr = &src[y * SRC_W];
+    const float *rNext = &src[yp1 * SRC_W];
+    float       *out   = &dst[y * SRC_W];
+
+    for (int x = 0; x < SRC_W; x++) {
+      const int xm1 = (x > 0) ? x - 1 : 0;
+      const int xp1 = (x < SRC_W - 1) ? x + 1 : SRC_W - 1;
+      const float lap = rPrev[x] + rNext[x] + rCurr[xm1] + rCurr[xp1] - 4.0f * rCurr[x];
+      out[x] = rCurr[x] - SHARPEN_BETA * lap;
+    }
   }
 }
 
 // --------------------------------------------------------------- drawing ---
-static void renderBand(uint16_t *dst, int by, float lo, float invSpan) {
+// Bicubic Catmull-Rom evaluation: computes a 32-element vertical slice once per
+// scanline, then evaluates 4-point horizontal cubic splines across output pixels.
+static void renderBand(uint16_t *dst, int by, float lo, float scale255) {
   for (int r = 0; r < BAND; r++) {
     const int    oy   = by + r;
-    const float *rowA = &smoothed[ys0[oy] * SRC_W];
-    const float *rowB = &smoothed[ys1[oy] * SRC_W];
-    const float  wy   = yw[oy];
-    uint16_t    *out  = &dst[r * IMG_W];
+    const float  wy0  = yw0[oy], wy1 = yw1[oy], wy2 = yw2[oy], wy3 = yw3[oy];
+    const float *r0   = &spatial[ys0[oy] * SRC_W];
+    const float *r1   = &spatial[ys1[oy] * SRC_W];
+    const float *r2   = &spatial[ys2[oy] * SRC_W];
+    const float *r3   = &spatial[ys3[oy] * SRC_W];
 
+    float line32[SRC_W];
+    for (int j = 0; j < SRC_W; j++) {
+      line32[j] = wy0 * r0[j] + wy1 * r1[j] + wy2 * r2[j] + wy3 * r3[j];
+    }
+
+    uint16_t *out = &dst[r * IMG_W];
     for (int ox = 0; ox < IMG_W; ox++) {
-      const uint8_t a  = xs0[ox];
-      const uint8_t b  = xs1[ox];
-      const float   wx = xw[ox];
-      const float   t  = rowA[a] + wx * (rowA[b] - rowA[a]);
-      const float   u  = rowB[a] + wx * (rowB[b] - rowB[a]);
-      out[ox] = mapColour(t + wy * (u - t), lo, invSpan);
+      const float val = xw0[ox] * line32[xs0[ox]] +
+                        xw1[ox] * line32[xs1[ox]] +
+                        xw2[ox] * line32[xs2[ox]] +
+                        xw3[ox] * line32[xs3[ox]];
+      out[ox] = mapColour(val, lo, scale255);
     }
   }
 }
@@ -255,12 +385,13 @@ static void renderBand(uint16_t *dst, int by, float lo, float invSpan) {
 // about to hand it is not still in flight from two bands ago.
 static void drawImage(float lo, float hi) {
   const float invSpan = 1.0f / (hi - lo);
+  const float scale255 = invSpan * 255.0f;
   uint16_t *buf[2] = { bandA, bandB };
   int idx = 0;
 
   if (!dmaOK) {                                   // DMA unavailable: plain path
     for (int by = 0; by < IMG_H; by += BAND) {
-      renderBand(bandA, by, lo, invSpan);
+      renderBand(bandA, by, lo, scale255);
       tft.pushImage(0, by, IMG_W, BAND, bandA);
     }
     return;
@@ -269,7 +400,7 @@ static void drawImage(float lo, float hi) {
   tft.startWrite();
   for (int by = 0; by < IMG_H; by += BAND) {
     uint16_t *dst = buf[idx];
-    renderBand(dst, by, lo, invSpan);
+    renderBand(dst, by, lo, scale255);
     tft.dmaWait();
     tft.pushImageDMA(0, by, IMG_W, BAND, dst);
     idx ^= 1;
@@ -280,7 +411,7 @@ static void drawImage(float lo, float hi) {
 
 static void drawScaleBar() {
   for (int i = 0; i < BAR_H; i++) {
-    uint16_t c = lut[255 - (i * 255) / (BAR_H - 1)];   // hot end at the top
+    uint16_t c = __builtin_bswap16(lut[255 - (i * 255) / (BAR_H - 1)]);   // hot end at the top
     tft.drawFastHLine(BAR_X, BAR_Y + i, BAR_W, c);
   }
   tft.drawRect(BAR_X - 1, BAR_Y - 1, BAR_W + 2, BAR_H + 2, TFT_DARKGREY);
@@ -356,7 +487,7 @@ static bool saveScreenshot() {
 
   const int32_t W = tft.width(), H = tft.height();   // 320 x 240, landscape
 
-  const size_t outCap = 65536;
+  const size_t outCap = 32768;
   uint8_t  *jpegBuf = (uint8_t  *)malloc(outCap);
   uint16_t *rowBuf  = (uint16_t *)malloc(W * 16 * sizeof(uint16_t));
   if (!jpegBuf || !rowBuf) {
@@ -436,7 +567,9 @@ static bool i2cRecover(uint8_t sda, uint8_t scl) {
     delayMicroseconds(10);
   }
 
-  pinMode(sda, OUTPUT_OPEN_DRAIN);          // manual STOP
+  digitalWrite(scl, LOW);
+  delayMicroseconds(10);
+  pinMode(sda, OUTPUT_OPEN_DRAIN);          // manual STOP: SCL low, SDA low, SCL high, SDA high
   digitalWrite(sda, LOW);
   delayMicroseconds(10);
   digitalWrite(scl, HIGH);
@@ -508,15 +641,11 @@ static void fatal(const char *msg) {
 // is 1664 bytes and used once, so it is heap-allocated and freed rather than
 // sitting in BSS for the life of the program.
 static bool sensorBegin() {
-  uint16_t *ee = (uint16_t *)malloc(832 * sizeof(uint16_t));
-  if (!ee) {
-    Serial.println("out of memory for EEPROM dump");
-    return false;
-  }
+  // Reuse mlxFrame (834 words) as the EEPROM buffer to avoid dynamic heap allocation at boot.
+  uint16_t *ee = mlxFrame;
 
   bool ok = (MLX90640_DumpEE(MLX_ADDR, ee) == 0) &&
             (MLX90640_ExtractParameters(ee, &params) == 0);
-  free(ee);
   if (!ok) return false;
 
   if (MLX90640_SetChessMode(MLX_ADDR) != 0)                  return false;
@@ -643,12 +772,19 @@ void loop() {
   seenSubpages |= (1 << (sub & 1));
 
   static bool shutterWasDown = false;
-  const bool shutterDown = digitalRead(BTN_SHUTTER) == LOW;
-  if (shutterDown && !shutterWasDown && !bursting) {
+  static uint32_t pressStart = 0;
+  const bool shutterDown = (digitalRead(BTN_SHUTTER) == LOW);
+  if (shutterDown && !shutterWasDown) {
+    pressStart = millis();
+  } else if (shutterDown && !bursting && (millis() - pressStart >= 500)) {
     bursting   = true;
     burstUntil = millis() + 2000;
     burstShots = 0;
     setStatus("recording 2s...");
+  } else if (!shutterDown && shutterWasDown) {
+    if (!bursting && (millis() - pressStart < 500)) {
+      saveScreenshot();
+    }
   }
   shutterWasDown = shutterDown;
 
@@ -656,6 +792,8 @@ void loop() {
   // were, so `frame` accumulates into a complete image.
   const float ta = MLX90640_GetTa(mlxFrame, &params) - TA_SHIFT;
   MLX90640_CalculateTo(mlxFrame, &params, EMISSIVITY, ta, frame);
+  MLX90640_BadPixelsCorrection(params.brokenPixels, frame, 1, &params);
+  MLX90640_BadPixelsCorrection(params.outlierPixels, frame, 1, &params);
 
   if (seenSubpages != 0x03) return;          // still half-blank, do not draw
 #if !SUBPAGE_RENDER
@@ -666,10 +804,22 @@ void loop() {
     memcpy(smoothed, frame, sizeof(smoothed));   // seed instead of ramping from 25C
     haveSmoothed = true;
   } else {
+#if SUBPAGE_RENDER
+    const uint8_t curSub = sub & 1;
+    for (int i = 0; i < SRC_W * SRC_H; i++) {
+      if ((((i >> 5) ^ i) & 1) == curSub) {
+        smoothed[i] += FILTER_ALPHA * (frame[i] - smoothed[i]);
+      }
+    }
+#else
     for (int i = 0; i < SRC_W * SRC_H; i++) {
       smoothed[i] += FILTER_ALPHA * (frame[i] - smoothed[i]);
     }
+#endif
   }
+
+  applySpatialGaussian(smoothed, blurred);
+  applySharpen(blurred, spatial);
 
   const uint32_t now = millis();
   if (lastDraw) {
@@ -678,15 +828,20 @@ void loop() {
   }
   lastDraw = now;
 
-  memcpy(rangeBuf, smoothed, sizeof(rangeBuf));
-  const int N     = SRC_W * SRC_H;
-  const int loIdx = (int)(PCT_LO * (N - 1));
-  const int hiIdx = (int)(PCT_HI * (N - 1));
+  memcpy(rangeBuf, spatial, sizeof(rangeBuf));
+  constexpr int N     = SRC_W * SRC_H;
+  constexpr int loIdx = (int)(PCT_LO * (N - 1));
+  constexpr int hiIdx = (int)(PCT_HI * (N - 1));
 
   std::nth_element(rangeBuf, rangeBuf + loIdx, rangeBuf + N);
   float lo = rangeBuf[loIdx];
-  std::nth_element(rangeBuf, rangeBuf + hiIdx, rangeBuf + N);
+  std::nth_element(rangeBuf + loIdx + 1, rangeBuf + hiIdx, rangeBuf + N);
   float hi = rangeBuf[hiIdx];
+
+  if (isnan(lo) || isnan(hi)) {
+    lo = rangeLo;
+    hi = rangeHi;
+  }
 
   if (hi - lo < SPAN_MIN) {
     const float mid = 0.5f * (lo + hi);
@@ -728,7 +883,8 @@ void loop() {
   // it is still readable and stops it competing with the image for budget.
   if (now - lastText >= 250) {
     lastText = now;
-    const float centre = 0.5f * (smoothed[11 * SRC_W + 15] + smoothed[12 * SRC_W + 16]);
+    const float centre = 0.25f * (spatial[11 * SRC_W + 15] + spatial[11 * SRC_W + 16] +
+                                  spatial[12 * SRC_W + 15] + spatial[12 * SRC_W + 16]);
     drawPanel(rangeLo, rangeHi, ta);
     drawFooter(centre, fps);
   }

@@ -637,11 +637,10 @@ static void fatal(const char *msg) {
 // Everything Adafruit's begin() did, minus the parts we cannot reach.
 //
 // Dumps the EEPROM, extracts calibration into our own params, sets chess mode,
-// resolution and subpage rate, and reads the serial number. The EEPROM buffer
-// is 1664 bytes and used once, so it is heap-allocated and freed rather than
-// sitting in BSS for the life of the program.
+// resolution and subpage rate, and reads the serial number. The 832-word EEPROM
+// dump is needed only once, so it borrows mlxFrame (834 words, not yet in use)
+// rather than taking a heap allocation or a dedicated 1664-byte BSS buffer.
 static bool sensorBegin() {
-  // Reuse mlxFrame (834 words) as the EEPROM buffer to avoid dynamic heap allocation at boot.
   uint16_t *ee = mlxFrame;
 
   bool ok = (MLX90640_DumpEE(MLX_ADDR, ee) == 0) &&

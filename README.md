@@ -9,7 +9,7 @@ board's display and resistive touch.
 - **Board**: ESP32-2432S028R, a 2.8" 320x240 ILI9341 SPI TFT with XPT2046
   resistive touch, on an ESP32-WROOM-32 module. No PSRAM, ~330 KB usable heap.
 - **Sensor**: Melexis MLX90640, a 32x24 pixel IR thermal array, connected via
-  I2C to CN1 — the 4-pin connector nearest the microSD slot. That header is
+  I2C to CN1 - the 4-pin connector nearest the microSD slot. That header is
   the only place the board exposes two free bidirectional GPIOs (27 and 22),
   so it's the only sensible place to hang an I2C peripheral.
 - **SD card**: the onboard microSD slot, wired to the ESP32's other SPI bus
@@ -38,10 +38,10 @@ official PlatformIO registry package is stuck on the older Arduino core.
 The MLX90640 driver in `lib/MLX90640/` is Melexis's own API, vendored
 directly rather than pulled in via the Adafruit MLX90640 library. Adafruit's
 port makes the whole Melexis API private members of its own class, which
-puts subpage-level reads out of reach — and subpage-level reads are what
+puts subpage-level reads out of reach - and subpage-level reads are what
 make the fast render path in `thermal.cpp` possible (see below).
 
-## `src/bringup.cpp` — display and touch bring-up
+## `src/bringup.cpp` - display and touch bring-up
 
 A standalone diagnostic sketch: prints chip/flash/PSRAM info over serial,
 lights the onboard RGB LED, and draws a full-screen crosshair wherever the
@@ -52,17 +52,119 @@ don't map linearly onto screen coordinates and vary panel to panel. Press
 each of the four red corner dots; the raw touch reading is shown on screen
 and echoed to serial. Take the extremes across all four presses and put them
 into the `RAW_X_MIN/MAX` and `RAW_Y_MIN/MAX` constants at the top of the
-file, then reflash — `loop()` uses those constants with `map()` and
+file, then reflash - `loop()` uses those constants with `map()` and
 `constrain()` to convert raw touch coordinates into screen pixels.
 
 The onboard RGB LED reports state at a glance: green when idle, blue while a
 touch is being tracked.
 
-## `src/thermal.cpp` — the thermal camera
+## `src/thermal.cpp` - the thermal camera
+
+### How the sensor measures temperature
+
+Each of the MLX90640's 768 pixels is a thermopile: a tiny absorber that
+warms slightly when infrared radiation from the scene lands on it, and
+produces a voltage that depends on the difference between the scene and the
+sensor's own die. The chip digitizes these voltages along with two internal
+references: a supply-voltage measurement (Vdd) and a die-temperature
+measurement (Ta). It does not output temperatures itself. Converting raw
+readings into degrees is done on the ESP32 by the Melexis driver.
+
+That conversion depends on per-unit calibration data. Every sensor is
+characterized at the factory and ships with its own offsets, gains,
+sensitivities, temperature coefficients and a list of defective pixels in an
+on-chip EEPROM. At boot, `sensorBegin()` reads the 832-word EEPROM
+(`MLX90640_DumpEE()`) and decodes it into `params`
+(`MLX90640_ExtractParameters()`). Every later conversion uses those
+coefficients, so a `paramsMLX90640` from one sensor is not valid on another.
+
+`sensorBegin()` then configures the measurement:
+
+- **Chess mode** (`MLX90640_SetChessMode()`): the two subpages form a
+  checkerboard rather than alternating rows, so a half-updated frame shows
+  fine-grained interleaving rather than horizontal banding.
+- **18-bit ADC resolution** (`MLX_RES_18BIT`, register value 2), the
+  factory calibration default.
+- **16 Hz subpage rate** (`MLX_RATE_16HZ`, register value 5). One subpage is
+  half the pixels, so this gives 8 complete frames per second. Faster rates
+  exist, but noise per pixel rises with rate and the I2C bus has to keep up.
+
+For each subpage, `MLX90640_CalculateTo()` compensates the raw pixel values
+for Vdd, die temperature, per-pixel offset and gain, and pixel sensitivity.
+The result is the infrared power each pixel received. It then solves for
+object temperature (To) using a Stefan-Boltzmann model of what the pixel
+sees. Two constants at the top of `thermal.cpp` feed that model.
+
+#### `EMISSIVITY` (default 0.95)
+
+Real surfaces emit less infrared than an ideal black body at the same
+temperature, and reflect some of their surroundings instead. Emissivity (ε)
+is the fraction they emit. What each pixel receives is approximately:
+
+```
+received ∝ ε·To⁴ + (1 − ε)·Tr⁴        (temperatures in kelvin)
+```
+
+where To is the object temperature and Tr is the temperature of the
+surroundings being reflected. The driver inverts this to recover To, so the
+emissivity you pass in determines how much of the signal is attributed to
+the object and how much to reflection.
+
+0.95 is a reasonable default for most everyday targets: skin (about 0.98),
+paint, plastic, wood, fabric, paper, and matte or oxidized surfaces. It is
+one global value applied to every pixel. Low-emissivity materials read
+badly with it. Polished metal (roughly 0.05 to 0.3) mostly reflects its
+surroundings, so a hot polished pan will read close to room temperature.
+The standard workaround is to put a patch of matte black paint or electrical
+tape on the object and measure that, not to adjust `EMISSIVITY` for the
+whole scene.
+
+If ε is set too low for the target, readings are pushed away from Tr: hot
+objects read hotter and cold objects read colder. If it is set too high,
+readings are pulled toward Tr. The error grows with the difference between
+the object and the room. For example, a true-blackbody target at 35 °C in a
+22 °C room reads roughly 0.6 °C high at ε = 0.95 (calculated from the model
+above, not measured).
+
+#### `TA_SHIFT` (default 8.0 °C)
+
+The reflected-temperature term needs a value for Tr, which the sensor cannot
+measure. The usual approximation is room air temperature, and the sensor's
+own die temperature is the nearest thing available. The die runs warmer than
+the room because of the chip's own power dissipation and heat from nearby
+parts, so `loop()` estimates Tr as:
+
+```cpp
+const float ta = MLX90640_GetTa(mlxFrame, &params) - TA_SHIFT;
+MLX90640_CalculateTo(mlxFrame, &params, EMISSIVITY, ta, frame);
+```
+
+The 8 °C figure is Melexis's recommended value for a bare sensor in open
+air. Despite the local variable being named `ta`, the value it holds is Tr.
+`CalculateTo()` measures the real die temperature from the frame data itself
+for its own compensation, and uses this argument only for the reflection
+term.
+
+As a result, `TA_SHIFT` matters only as much as the emissivity lets it:
+
+- At ε = 1.0, the `(1 − ε)` term vanishes and `TA_SHIFT` has no effect.
+- At ε = 0.95, reflection carries about 5% of the weight, so the full 8 °C
+  shift moves readings near room temperature by only about 0.4 °C. A lower
+  Tr raises the computed To.
+- At low emissivity, reflection dominates, and `TA_SHIFT` becomes
+  significant.
+
+8 °C suits a sensor mounted in free air. If the sensor is enclosed, or close
+to the ESP32 module or the display backlight, the die will run hotter and
+the shift should be larger. To calibrate it, let the unit warm up for a few
+minutes, compare `MLX90640_GetTa()` against a reference thermometer in the
+same room, and set `TA_SHIFT` to the difference. Given the small weight at
+ε = 0.95, this is only worth doing when chasing sub-degree accuracy or
+measuring low-emissivity targets.
 
 ### Reading the sensor
 
-The MLX90640 streams its 32x24 array as two interleaved "subpages" — in
+The MLX90640 streams its 32x24 array as two interleaved "subpages" - in
 chess (checkerboard) mode, each I2C read returns one half of a checkerboard
 pattern of pixels, leaving the other half untouched in the result buffer.
 `MLX90640_CalculateTo()` only writes the pixels belonging to the subpage it
@@ -86,7 +188,7 @@ speed, the bus falls back to 400 kHz automatically.
 A power-cycle-proof recovery routine (`i2cRecover`) bit-bangs the bus free
 before every `Wire.begin()`, terminating with a manual STOP sequence. This
 matters because the ESP32 resetting (a reflash, a watchdog trip) does not
-power-cycle the sensor — it can be left mid-transaction holding SDA low,
+power-cycle the sensor - it can be left mid-transaction holding SDA low,
 which a plain `Wire.begin()` retry cannot fix, since the master can't issue
 a START while SDA is stuck low.
 
@@ -158,8 +260,21 @@ the actual rendered image, colour scale bar, and UI panels.
 
 - **Tap (< 500 ms)**: saves a single screenshot.
 - **Hold ($\ge 500$ ms)**: records a 2-second burst saving every rendered
-  frame — useful for capturing transient thermal events.
+  frame - useful for capturing transient thermal events.
 - The JPEG encoder output buffer is right-sized to 32 KB to avoid heap fragmentation.
+
+## Panel quirks (this unit)
+
+- **Display inversion must be on** (`-DTFT_INVERSION_ON=1`). Without INVON
+  every colour shows as its complement: red appears cyan, black appears white.
+  This is what previously looked like a "dead red channel". It isn't one; the
+  glass reproduces red fine once inversion is set.
+- **GRAM reads must be slow** (`SPI_READ_FREQUENCY` at 6 MHz). At 20 MHz
+  every read framed one byte late, so read-back (and every screenshot) lost
+  red and shifted green into blue.
+- `pio run -e paneltest -t upload -t monitor` re-checks both: it dumps the
+  controller registers, verifies a GRAM write/read round trip, and draws
+  colour bars plus per-channel ramps.
 
 ## Wiring summary
 

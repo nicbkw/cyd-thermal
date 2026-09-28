@@ -1,7 +1,7 @@
 // MLX90640 thermal camera on the ESP32-2432S028R (Cheap Yellow Display).
 //
-// 32x24 IR array, bilinearly upscaled 8x to a 256x192 image, with a colour
-// scale and readouts in the margins. Landscape, 320x240.
+// 32x24 IR array, bicubic (Catmull-Rom) upscaled 8x to a 256x192 image, with
+// a colour scale and readouts in the margins. Landscape, 320x240.
 //
 // Wiring: the sensor goes on CN1, the 4-pin connector nearest the microSD slot,
 // which carries 3V3, GND, GPIO 27 and GPIO 22. Those two GPIOs are the only

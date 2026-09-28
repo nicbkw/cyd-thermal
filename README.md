@@ -226,13 +226,15 @@ Key performance and image quality choices:
   `ys0..ys3`, `xw0..xw3`, `yw0..yw3`) are built once at boot (`buildMaps()`)
   with horizontal/vertical mirror flipping folded in.
 - **Separable scanline evaluation**: `renderBand()` computes a 32-element
-  vertical cubic slice once per scanline ($\approx 128$ FLOPs), then evaluates
-  4-point horizontal splines across the 256 screen pixels ($\approx 1.5$ ms
-  per frame total).
+  vertical cubic slice once per scanline (128 multiply-adds), then evaluates
+  4-point horizontal splines across the 256 screen pixels, about 4.5
+  multiply-adds per output pixel instead of 16.
 - **Asynchronous double-buffered SPI DMA**: The image is rendered and pushed
-  in 16-row bands. Two buffers alternate: while one is being transferred over
-  SPI via `pushImageDMA()`, the other is being computed, fully overlapping
-  computation with SPI bus transfer (`USE_DMA 1` with `-O3` optimization).
+  in 8-row bands (`BAND`), two 4 KB buffers instead of a 98 KB framebuffer.
+  While one is being transferred over SPI via `pushImageDMA()`, the other is
+  being computed (`USE_DMA 1` with `-O3` optimization). Computing a full image
+  takes roughly 10 ms against roughly 18 ms of SPI at 40 MHz (estimates, not
+  benchmarks), so the overlap hides most of the arithmetic.
 - **SPI wire-order colour LUT**: A 256-entry Inferno palette is built once at
   boot with bytes pre-swapped into SPI wire order (`lut[i] = (c >> 8) | (c << 8)`).
   This allows DMA to transmit directly to the ILI9341 display with zero runtime

@@ -20,11 +20,13 @@ board's display and resistive touch.
 
 ## Build targets
 
-Two firmwares share one `platformio.ini`, switched with `-e`:
+The firmwares share one `platformio.ini`, switched with `-e`:
 
 ```
-pio run -e bringup -t upload -t monitor   # display + touch bring-up / calibration
-pio run -e thermal -t upload -t monitor   # MLX90640 thermal camera (default)
+pio run -e bringup -t upload -t monitor      # display + touch bring-up / calibration
+pio run -e thermal -t upload -t monitor      # MLX90640 thermal camera (default)
+pio run -e thermalweb -t upload -t monitor   # thermal camera + live web view
+pio run -e paneltest -t upload -t monitor    # panel colour / read-back diagnostic
 ```
 
 TFT_eSPI is configured entirely through `build_flags` in `platformio.ini`
@@ -264,6 +266,39 @@ the actual rendered image, colour scale bar, and UI panels.
 - **Hold ($\ge 500$ ms)**: records a 2-second burst saving every rendered
   frame - useful for capturing transient thermal events.
 - The JPEG encoder output buffer is right-sized to 32 KB to avoid heap fragmentation.
+
+## `thermalweb` - live view in a browser
+
+The same `thermal.cpp`, built with `-DTHERMAL_WEB=1` plus `src/web.cpp`: the
+display works exactly as before, and a web page at the board's address shows
+the same image live.
+
+It does not mirror the screen. Reading the panel back (as screenshots do) is
+about 230 KB per frame at the 6 MHz GRAM read clock, roughly 300 ms during
+which the display cannot be drawn. Instead each rendered frame's `spatial[]`
+field (32x24, after all filtering) is sent over a WebSocket as 1.5 KB of
+int16 hundredths of a degree, plus the colour-scale range, ambient, centre
+readout and device fps. The browser upscales it with the same Catmull-Rom
+maths and Inferno stops as the device, at 16x (512x384) and full 8-bit
+colour. The page adds a hover/tap temperature readout, pause, and PNG save.
+It is fully self-contained, so it works on the access point with no internet.
+
+**WiFi setup:** copy `include/wifi_secrets.example.h` to
+`include/wifi_secrets.h` (gitignored) and set `WIFI_SSID` / `WIFI_PASS`. The
+board joins that network and the footer shows its IP; `http://thermal.local`
+also works where mDNS resolves. Without the file, or if the join fails
+within 15 s, it starts its own access point instead: SSID `cyd-thermal`,
+password `cydthermal` (override with `WIFI_AP_PASS`), page at
+`http://192.168.4.1`.
+
+Up to 4 browsers can connect. Each client's send queue is capped at 4 frames
+(`WS_MAX_QUEUED_MESSAGES`), so a slow link drops frames rather than falling
+behind. The page shows link fps and dropped frames. WiFi modem sleep is
+disabled for steady latency, which costs some idle current.
+
+WiFi pushes the image to ~1.26 MB, so this env uses `min_spiffs.csv` (1.9 MB
+app slots) instead of `default.csv`. Flashing it changes the partition table,
+which is harmless here since nothing is stored in flash.
 
 ## Panel quirks (this unit)
 

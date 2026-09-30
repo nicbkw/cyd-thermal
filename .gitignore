@@ -1,3 +1,4 @@
 .pio/
 .vscode/
 *.bak
+include/wifi_secrets.h

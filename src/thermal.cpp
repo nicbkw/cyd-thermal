@@ -36,6 +36,15 @@
 #include <MLX90640_API.h>
 #include <algorithm>
 
+// Built with -DTHERMAL_WEB=1 by the `thermalweb` env: adds WiFi and a live
+// browser view that streams spatial[]. See src/web.cpp.
+#ifndef THERMAL_WEB
+#define THERMAL_WEB 0
+#endif
+#if THERMAL_WEB
+#include "web.h"
+#endif
+
 // ---------------------------------------------------------------- wiring ---
 #define I2C_SDA 27
 #define I2C_SCL 22
@@ -454,6 +463,18 @@ static void drawFooter(float centre, float fps) {
   tft.drawFloat(fps, 1, 150, FOOT_Y + 26, 2);
   tft.drawString("fps", 190, FOOT_Y + 26, 2);
 
+#if THERMAL_WEB
+  // Only repaint when it changes: nothing else draws in this corner.
+  static char shown[24] = "";
+  const char *addr = webAddress();
+  if (strcmp(addr, shown) != 0) {
+    strncpy(shown, addr, sizeof(shown) - 1);
+    tft.setTextColor(TFT_LIGHTGREY, TFT_BLACK);
+    tft.setTextPadding(170);
+    tft.drawString(shown, 150, FOOT_Y + 4, 2);
+  }
+#endif
+
   tft.setTextPadding(0);
 }
 
@@ -692,6 +713,11 @@ void setup() {
     Serial.println("no SD card found; shutter button disabled");
   }
 
+#if THERMAL_WEB
+  // Non-blocking: the station join proceeds while the sensor comes up below.
+  webBegin(FLIP_X, FLIP_Y);
+#endif
+
   // Seed the result buffer. Until both subpages have arrived once, half of it
   // is whatever CalculateTo has not written yet.
   for (int i = 0; i < SRC_W * SRC_H; i++) frame[i] = 25.0f;
@@ -750,6 +776,10 @@ void loop() {
   static float    fps = 0;
   static uint8_t  failures = 0;
   static bool     slowedBus = false;
+
+#if THERMAL_WEB
+  webPoll();
+#endif
 
   const int sub = MLX90640_GetFrameData(MLX_ADDR, mlxFrame);
   if (sub < 0) {
@@ -854,8 +884,15 @@ void loop() {
     rangeHi += SMOOTH * (hi - rangeHi);
   }
 
+  const float centre = 0.25f * (spatial[11 * SRC_W + 15] + spatial[11 * SRC_W + 16] +
+                                spatial[12 * SRC_W + 15] + spatial[12 * SRC_W + 16]);
+
   drawImage(rangeLo, rangeHi);
   drawCentreMark();
+
+#if THERMAL_WEB
+  webPublish(spatial, rangeLo, rangeHi, ta, centre, fps);
+#endif
 
   if (bursting) {
     saveScreenshot();
@@ -882,8 +919,6 @@ void loop() {
   // it is still readable and stops it competing with the image for budget.
   if (now - lastText >= 250) {
     lastText = now;
-    const float centre = 0.25f * (spatial[11 * SRC_W + 15] + spatial[11 * SRC_W + 16] +
-                                  spatial[12 * SRC_W + 15] + spatial[12 * SRC_W + 16]);
     drawPanel(rangeLo, rangeHi, ta);
     drawFooter(centre, fps);
   }

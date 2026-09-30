@@ -39,7 +39,10 @@ static const char WEB_PAGE[] = R"HTML(<!doctype html>
   }
   .scale { display: flex; flex-direction: column; align-items: center; width: 52px; }
   .scale span { font-variant-numeric: tabular-nums; font-size: 13px; }
-  #bar { flex: 1; width: 16px; margin: 6px 0; border-radius: 3px; border: 1px solid var(--line); }
+  /* height 0 + flex 1: the bar fills whatever height the image gives the row
+     instead of imposing its 256px canvas height on it. */
+  #bar { flex: 1 1 0; height: 0; min-height: 0; width: 16px; margin: 6px 0;
+         border-radius: 3px; border: 1px solid var(--line); }
   .readouts {
     display: grid; grid-template-columns: repeat(4, 1fr); gap: 8px; margin-top: 12px;
   }

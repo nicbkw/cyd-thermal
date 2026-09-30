@@ -77,7 +77,7 @@ static uint32_t seq;
 static char     address[24];
 
 static void startAp() {
-  WiFi.disconnect(true);
+  if (WiFi.getMode() & WIFI_STA) WiFi.disconnect(true);   // abandon a failed join
   WiFi.mode(WIFI_AP);
   WiFi.softAP(AP_SSID, WIFI_AP_PASS);
   netState = NetState::ApUp;

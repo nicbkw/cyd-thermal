@@ -4,6 +4,8 @@ PlatformIO firmware for the ESP32-2432S028R "Cheap Yellow Display" (CYD): an
 MLX90640 thermal camera viewer, plus a bring-up/calibration sketch for the
 board's display and resistive touch.
 
+**[Source code on GitHub (nicbkw/cyd-thermal)](https://github.com/nicbkw/cyd-thermal)** *(MIT License)*
+
 ## Hardware
 
 - **Board**: ESP32-2432S028R, a 2.8" 320x240 ILI9341 SPI TFT with XPT2046
@@ -324,3 +326,7 @@ which is harmless here since nothing is stored in flash.
 | RGB LED | R 4, G 16, B 17 | common anode |
 | LDR | GPIO 34 | analog in (bringup only) |
 | Shutter | GPIO 0 | BOOT button, active low |
+
+## License
+
+This project is released under the **[MIT License](https://github.com/nicbkw/cyd-thermal/blob/main/LICENSE)**. The vendored Melexis MLX90640 API in `lib/MLX90640/` retains its original Apache-2.0 licence.
